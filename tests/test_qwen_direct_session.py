@@ -133,9 +133,9 @@ def test_qwen_direct_inside_real_stardive_session_drive_guide_and_takeover():
         assert "draw_circle X Y R LABEL" in agent.context.system_prompt.split("Operating rules:")[1]
         first, after_click, after_key = adapter.turn_texts
         assert "prev_receipt: click->dispatched_check_new_frame" in after_click
-        assert "只写该字段的值" in after_click
-        assert "消息草稿" in after_click and "原文" in after_click
-        assert "只写该字段的值" not in first + after_key
+        # Field-extraction rule lives in the static system prompt instead of repeating 110 chars after every click.
+        assert "只写该字段的值" not in after_click
+        assert "工号是 A12" not in after_click
         assert "prev_receipt: key->" in after_key
         assert any(d.get("shape") == "rect" for d in draw_msgs)
         assert any(
@@ -288,10 +288,10 @@ def test_direct_snapshot_retains_only_observed_actions_across_two_compactions():
         session = holder[0] = Session(Config(stt="none"), _FakeWS(holder))
         session.mode = "drive"
         replies = (
-            ["key Enter\ndraw_label 10 20 LABEL_R73\nwait 0\nkey unsent\n"] + ["wait 0\n"] * 18 + ["done checked\n"]
+            ["key Enter\ndraw_label 10 20 LABEL_R73\nwait 0\nkey unsent\n"] + ["wait 0\n"] * 28 + ["done checked\n"]
         )
         agent = session.live = QwenDirectLiveAgent(
-            session, adapter=_StubAdapter(replies), max_steps=20, stall_limit=0.0
+            session, adapter=_StubAdapter(replies), max_steps=32, stall_limit=0.0
         )
         await agent.start()
         try:

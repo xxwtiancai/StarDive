@@ -28,17 +28,17 @@ def test_fastbrain_batches_deletes_then_appends_again(monkeypatch):
         ctx = agent.context
         ctx.add_note("sheet=Q4")
         try:
-            for step in range(1, 21):
+            for step in range(1, 31):
                 before = len(peer.sent)
                 old = list(peer.live)
                 turn, _ = await _step(agent.adapter, ctx, step, receipt=f"ok_{step}")
                 ctx.finish_turn(turn, "click 500 500", "ok")
                 deleted = [e["item_id"] for e in peer.sent[before:] if e["type"] == "conversation.item.delete"]
                 snapshots = [t for t in _created(peer, before) if "[MEMORY SNAPSHOT]" in t]
-                if step in (11, 19):
-                    # Each historical turn owns text, committed audio/image, and output.
-                    assert deleted == old[:-6]
-                    assert len(peer.live) == 9
+                if step in (17, 29):
+                    # Each historical turn owns text, committed audio/image, and output (keeps 4 hot turns = 12 items).
+                    assert deleted == old[:-12]
+                    assert len(peer.live) == 15
                     assert len(snapshots) == 1 and "sheet=Q4" in snapshots[0]
                     assert snapshots[0].count(f"prev_receipt: ok_{step}") == 1
                 else:

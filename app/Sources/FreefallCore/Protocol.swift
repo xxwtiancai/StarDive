@@ -352,7 +352,13 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 
 public struct FrameRequest: Codable, Equatable, Sendable {
     public var max_edge: Int
-    public init(max_edge: Int) { self.max_edge = max_edge }
+    /// Optional `[x, y, w, h]` sub-region on the `0..1000` normalized grid of the
+    /// shared display or target app for native physical-pixel ROI capture.
+    public var region: [Int]? = nil
+    public init(max_edge: Int, region: [Int]? = nil) {
+        self.max_edge = max_edge
+        self.region = region
+    }
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
@@ -603,10 +609,14 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var diff_tiles: [[Int]]? = nil
     /// True when more than 32 tiles changed in this frame (or on initial/resized frame).
     public var diff_tile_overflow: Bool? = nil
+    /// Exact `[x, y, w, h]` normalized `0..1000` sub-region actually captured for an
+    /// on-demand native ROI frame; omitted on full-surface frames.
+    public var crop_region: [Double]? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
                 tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
-                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil) {
+                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil,
+                cropRegion: [Double]? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -621,6 +631,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.tile_rgb_diff_ratio = tileRGBDiffRatio
         self.diff_tiles = diffTiles
         self.diff_tile_overflow = diffTileOverflow
+        self.crop_region = cropRegion
     }
 }
 

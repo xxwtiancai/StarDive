@@ -51,6 +51,15 @@ INSPECT_REALTIME_TOKEN_BUDGET = 1280
 # (e.g. 1024x640 or 1024x576 at Q86-92 4:4:4, <= 185 KB).
 ROI_CROP_TOKEN_BUDGET = 640
 ROI_CROP_FRACTION = 0.45
+ROI_BBOX_PAD_FRACTION = 0.25
+ROI_BBOX_MAX_PAD_NORM = 60.0
+ROI_MIN_PHYS_WIDTH = 448
+ROI_MIN_PHYS_HEIGHT = 288
+ROI_MAX_ASPECT_RATIO = 4.5
+ROI_ADAPTIVE_MAX_FRACTION = 0.55
+ROI_ADAPTIVE_MIN_NORM = 180
+ROI_FUNNEL_L1_FRACTION = 0.50
+ROI_FUNNEL_DRILL_MAX_PARENT_FRAC = 0.65
 _WS_IMAGE_JSON_OVERHEAD = len('{"type": "input_image_buffer.append", "image": ""}')
 MIN_LIFT_RATIO = 0.41
 
@@ -487,6 +496,7 @@ class ScaledFrame:
     subsampling: int = -1
     downgraded: bool = False
     crop_box: tuple[int, int, int, int] | None = None
+    crop_region: tuple[float, float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if not self.requested_tier:
@@ -711,6 +721,232 @@ def same_tiled_surface(frame: Frame, latest: Frame) -> bool:
     return False
 
 
+def compute_adaptive_1to1_region_norm(
+    phys_width: int,
+    phys_height: int,
+    focus_norm: tuple[int, int],
+    *,
+    budget_tokens: int = ROI_CROP_TOKEN_BUDGET,
+    min_phys_w: int = ROI_MIN_PHYS_WIDTH,
+    min_phys_h: int = ROI_MIN_PHYS_HEIGHT,
+    max_frac: float = ROI_ADAPTIVE_MAX_FRACTION,
+    min_norm: int = ROI_ADAPTIVE_MIN_NORM,
+) -> tuple[int, int, int, int]:
+    """Compute a normalized `[x, y, w, h]` (0..1000) region sized for ~1:1 native pixels at `budget_tokens`."""
+    src_w = max(1, int(phys_width))
+    src_h = max(1, int(phys_height))
+    target_pixels = max(1, int(budget_tokens)) * (TILE_SIZE * TILE_SIZE)
+    ar = max(0.5, min(2.5, src_w / src_h))
+    ideal_w = math.sqrt(target_pixels * ar)
+    ideal_h = math.sqrt(target_pixels / ar)
+
+    max_w = src_w * max(0.15, min(1.0, float(max_frac)))
+    max_h = src_h * max(0.15, min(1.0, float(max_frac)))
+    floor_w = min(src_w, max(1, int(min_phys_w)))
+    floor_h = min(src_h, max(1, int(min_phys_h)))
+
+    cw = max(floor_w, min(max_w, ideal_w)) if floor_w <= max_w else float(floor_w)
+    ch = max(floor_h, min(max_h, ideal_h)) if floor_h <= max_h else float(floor_h)
+    w_norm = max(min(1000, int(min_norm)), min(1000, math.ceil(cw * 1000.0 / src_w)))
+    h_norm = max(min(1000, int(min_norm)), min(1000, math.ceil(ch * 1000.0 / src_h)))
+
+    fx = max(0.0, min(1000.0, float(focus_norm[0])))
+    fy = max(0.0, min(1000.0, float(focus_norm[1])))
+    x = max(0, min(1000 - w_norm, round(fx - w_norm / 2.0)))
+    y = max(0, min(1000 - h_norm, round(fy - h_norm / 2.0)))
+    return (x, y, w_norm, h_norm)
+
+
+def compute_funnel_l1_region_norm(
+    phys_width: int,
+    phys_height: int,
+    focus_norm: tuple[int, int],
+    *,
+    frac: float = ROI_FUNNEL_L1_FRACTION,
+) -> tuple[int, int, int, int]:
+    """Compute a Funnel L0 -> L1 window-discovery region (`~50% x 50%` normalized) centered on `focus_norm`.
+
+    On clients with Z-order window framing, a `>= 45% x 45%` request triggers deterministic
+    complete-window enclosure for non-fullscreen windows while falling back cleanly to a crisp
+    regional view on maximized windows and older clients.
+    """
+    _ = (phys_width, phys_height)
+    size_norm = max(450, min(1000, round(max(0.45, min(1.0, float(frac))) * 1000.0)))
+    fx = max(0.0, min(1000.0, float(focus_norm[0])))
+    fy = max(0.0, min(1000.0, float(focus_norm[1])))
+    x = max(0, min(1000 - size_norm, round(fx - size_norm / 2.0)))
+    y = max(0, min(1000 - size_norm, round(fy - size_norm / 2.0)))
+    return (x, y, size_norm, size_norm)
+
+
+def compute_funnel_drill_region_norm(
+    phys_width: int,
+    phys_height: int,
+    focus_global_norm: tuple[int, int],
+    parent_crop_region: tuple[float, float, float, float],
+    *,
+    budget_tokens: int = ROI_CROP_TOKEN_BUDGET,
+    min_phys_w: int = ROI_MIN_PHYS_WIDTH,
+    min_phys_h: int = ROI_MIN_PHYS_HEIGHT,
+    max_parent_frac: float = ROI_FUNNEL_DRILL_MAX_PARENT_FRAC,
+) -> tuple[int, int, int, int]:
+    """Compute a strictly narrower Funnel L1 -> L2 point-drill region inside `parent_crop_region`.
+
+    Targets ~1:1 native pixels while guaranteeing both axes stay `< 450` norm (never re-triggering
+    L1 window expansion) and strictly bounded inside `parent_crop_region`.
+    """
+    src_w = max(1, int(phys_width))
+    src_h = max(1, int(phys_height))
+    _bx, _by, bw, bh = compute_adaptive_1to1_region_norm(
+        src_w,
+        src_h,
+        focus_global_norm,
+        budget_tokens=budget_tokens,
+        min_phys_w=min_phys_w,
+        min_phys_h=min_phys_h,
+    )
+    px, py, pw, ph = parent_crop_region
+    p_x1 = max(0, min(999, math.floor(px)))
+    p_y1 = max(0, min(999, math.floor(py)))
+    p_x2 = max(p_x1 + 1, min(1000, math.ceil(px + pw)))
+    p_y2 = max(p_y1 + 1, min(1000, math.ceil(py + ph)))
+    p_w = max(1, p_x2 - p_x1)
+    p_h = max(1, p_y2 - p_y1)
+
+    floor_w = max(1, min(p_w, math.ceil(min(src_w, max(1, int(min_phys_w))) * 1000.0 / src_w)))
+    floor_h = max(1, min(p_h, math.ceil(min(src_h, max(1, int(min_phys_h))) * 1000.0 / src_h)))
+    narrow_w = p_w - 1 if p_w > 1 else 1
+    narrow_h = p_h - 1 if p_h > 1 else 1
+    cap_w = min(440, max(min(floor_w, narrow_w), min(narrow_w, round(p_w * float(max_parent_frac)))))
+    cap_h = min(440, max(min(floor_h, narrow_h), min(narrow_h, round(p_h * float(max_parent_frac)))))
+
+    # Preserve the shared display's exact aspect ratio (`w_norm == h_norm`) so Realtime video
+    # streams locked to the initial landscape grid never pillarbox or center-crop L2 frames.
+    side = max(1, min(p_w, p_h, min(bw, cap_w), min(bh, cap_h)))
+    w_norm = side
+    h_norm = side
+    fx = max(float(p_x1), min(float(p_x2), float(focus_global_norm[0])))
+    fy = max(float(p_y1), min(float(p_y2), float(focus_global_norm[1])))
+    x = max(p_x1, min(p_x2 - w_norm, round(fx - w_norm / 2.0)))
+    y = max(p_y1, min(p_y2 - h_norm, round(fy - h_norm / 2.0)))
+    return (x, y, w_norm, h_norm)
+
+
+def clamp_funnel_subbbox_region_norm(
+    phys_width: int,
+    phys_height: int,
+    bbox_global_norm: tuple[int, int, int, int],
+    parent_crop_region: tuple[float, float, float, float],
+) -> tuple[int, int, int, int]:
+    """Expand a nested `inspect X Y W H` box inside `parent_crop_region` without ever re-triggering
+    L1 window expansion (`>= 450 x 450`) or overflowing outside `parent_crop_region`.
+    """
+    _rx, _ry, rw, rh = compute_padded_bbox_region_norm(phys_width, phys_height, bbox_global_norm)
+    px, py, pw, ph = parent_crop_region
+    p_x1 = max(0, min(999, math.floor(px)))
+    p_y1 = max(0, min(999, math.floor(py)))
+    p_x2 = max(p_x1 + 1, min(1000, math.ceil(px + pw)))
+    p_y2 = max(p_y1 + 1, min(1000, math.ceil(py + ph)))
+    p_w = max(1, p_x2 - p_x1)
+    p_h = max(1, p_y2 - p_y1)
+
+    src_w = max(1, int(phys_width))
+    src_h = max(1, int(phys_height))
+    rw = max(1, min(rw, p_w))
+    rh = max(1, min(rh, p_h))
+    # Prevent flipping into portrait on a landscape display (which breaks DashScope's fixed-aspect video stream).
+    if src_w > src_h:
+        rw_px = (rw / 1000.0) * src_w
+        rh_px = (rh / 1000.0) * src_h
+        if rw_px < rh_px * 1.15:
+            target_rw = math.ceil((rh_px * (src_w / src_h)) * 1000.0 / src_w)
+            rw = min(p_w, max(rw, min(440, target_rw)))
+    if rw >= 450 and rh >= 450:
+        if rw <= rh:
+            rw = 440
+        else:
+            rh = 440
+
+    cx = float(bbox_global_norm[0]) + float(bbox_global_norm[2]) / 2.0
+    cy = float(bbox_global_norm[1]) + float(bbox_global_norm[3]) / 2.0
+    x = max(p_x1, min(p_x2 - rw, round(cx - rw / 2.0)))
+    y = max(p_y1, min(p_y2 - rh, round(cy - rh / 2.0)))
+    return (x, y, rw, rh)
+
+
+def compute_padded_bbox_region_norm(
+    phys_width: int,
+    phys_height: int,
+    bbox_norm: tuple[int, int, int, int],
+    *,
+    pad_frac: float = ROI_BBOX_PAD_FRACTION,
+    max_pad_norm: float = ROI_BBOX_MAX_PAD_NORM,
+    min_phys_w: int = ROI_MIN_PHYS_WIDTH,
+    min_phys_h: int = ROI_MIN_PHYS_HEIGHT,
+    max_aspect: float = ROI_MAX_ASPECT_RATIO,
+) -> tuple[int, int, int, int]:
+    """Expand a model `inspect X Y W H` box with bounded safety padding, physical min floor,
+    and wide-strip aspect guardrails so 4K full-row table strips stay crisp and unclipped.
+    """
+    src_w = max(1, int(phys_width))
+    src_h = max(1, int(phys_height))
+    bx = max(0.0, min(999.0, float(bbox_norm[0])))
+    by = max(0.0, min(999.0, float(bbox_norm[1])))
+    bw = max(1.0, min(1000.0 - bx, float(bbox_norm[2])))
+    bh = max(1.0, min(1000.0 - by, float(bbox_norm[3])))
+    cx = bx + bw / 2.0
+    cy = by + bh / 2.0
+
+    pad_x = min(bw * max(0.0, float(pad_frac)), float(max_pad_norm))
+    pad_y = min(bh * max(0.0, float(pad_frac)), float(max_pad_norm))
+    raw_w = ((bw + 2.0 * pad_x) / 1000.0) * src_w
+    raw_h = ((bh + 2.0 * pad_y) / 1000.0) * src_h
+
+    cw = max(float(min(src_w, max(1, int(min_phys_w)))), min(float(src_w), raw_w))
+    ch = max(float(min(src_h, max(1, int(min_phys_h)))), min(float(src_h), raw_h))
+
+    aspect = max(1.0, float(max_aspect))
+    if cw / max(1.0, ch) > aspect:
+        ch = min(float(src_h), cw / aspect)
+    elif ch / max(1.0, cw) > aspect:
+        cw = min(float(src_w), ch / aspect)
+
+    w_norm = max(1, min(1000, math.ceil(cw * 1000.0 / src_w)))
+    h_norm = max(1, min(1000, math.ceil(ch * 1000.0 / src_h)))
+    x = max(0, min(1000 - w_norm, round(cx - w_norm / 2.0)))
+    y = max(0, min(1000 - h_norm, round(cy - h_norm / 2.0)))
+    return (x, y, w_norm, h_norm)
+
+
+def crop_box_to_crop_region(
+    crop_box: tuple[int, int, int, int],
+    src_width: int,
+    src_height: int,
+) -> tuple[float, float, float, float]:
+    """Convert integer-pixel `crop_box (x1, y1, x2, y2)` into normalized `crop_region (x, y, w, h)`."""
+    x1, y1, x2, y2 = crop_box
+    sw = max(1, int(src_width))
+    sh = max(1, int(src_height))
+    return (
+        x1 * 1000.0 / sw,
+        y1 * 1000.0 / sh,
+        max(1, x2 - x1) * 1000.0 / sw,
+        max(1, y2 - y1) * 1000.0 / sh,
+    )
+
+
+def map_crop_region_norm_to_global_norm(
+    x_crop_norm: float,
+    y_crop_norm: float,
+    crop_region: tuple[float, float, float, float],
+) -> tuple[int, int]:
+    """Map local 0-1000 crop coordinates to global 0-1000 via client-authoritative `crop_region`."""
+    cx, cy, cw, ch = crop_region
+    gx = cx + (max(0.0, min(1000.0, float(x_crop_norm))) / 1000.0) * cw
+    gy = cy + (max(0.0, min(1000.0, float(y_crop_norm))) / 1000.0) * ch
+    return max(0, min(1000, round(gx))), max(0, min(1000, round(gy)))
+
+
 def compute_roi_crop_box(
     src_width: int,
     src_height: int,
@@ -758,6 +994,8 @@ def map_crop_norm_to_global_norm(
 
 def _format_remapped_raw(verb: str, args: dict[str, Any], original_raw: str) -> str:
     """Format canonical global-coordinate DSL text so action history never logs crop-local numbers."""
+    if verb == "inspect" and all(k in args for k in ("x", "y", "w", "h")):
+        return f"inspect {args['x']} {args['y']} {args['w']} {args['h']}"
     if verb in ("click", "double_click", "right_click", "move", "inspect") and "x" in args and "y" in args:
         return f"{verb} {args['x']} {args['y']}"
     if verb == "scroll" and all(k in args for k in ("x", "y", "dx", "dy")):
@@ -784,6 +1022,82 @@ def _format_remapped_raw(verb: str, args: dict[str, Any], original_raw: str) -> 
     return original_raw
 
 
+def remap_dsl_command_from_crop_region(
+    cmd: ActionCommand,
+    crop_region: tuple[float, float, float, float],
+    src_width: int = 0,
+    src_height: int = 0,
+) -> ActionCommand:
+    """Translate any coordinate-bearing DSL command from crop-local 0-1000 to full-screen 0-1000
+    using client-authoritative normalized `crop_region (cx, cy, cw, ch)`.
+    """
+    _cx, _cy, cw, ch = crop_region
+    args = dict(cmd.args)
+    verb = cmd.verb
+
+    if verb in ("click", "double_click", "right_click", "move", "scroll", "draw_label", "callout"):
+        if "x" in args and "y" in args:
+            gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            args["x"], args["y"] = gx, gy
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "inspect":
+        if all(k in args for k in ("x", "y", "w", "h")):
+            gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            gx = min(999, gx)
+            gy = min(999, gy)
+            gw = max(1, min(1000 - gx, round(float(args["w"]) * cw / 1000.0)))
+            gh = max(1, min(1000 - gy, round(float(args["h"]) * ch / 1000.0)))
+            args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        if "x" in args and "y" in args:
+            gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            args["x"], args["y"] = gx, gy
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb in ("drag", "draw_arrow", "draw_line"):
+        if all(k in args for k in ("x1", "y1", "x2", "y2")):
+            gx1, gy1 = map_crop_region_norm_to_global_norm(args["x1"], args["y1"], crop_region)
+            gx2, gy2 = map_crop_region_norm_to_global_norm(args["x2"], args["y2"], crop_region)
+            args["x1"], args["y1"], args["x2"], args["y2"] = gx1, gy1, gx2, gy2
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb in ("draw_box", "copy"):
+        if all(k in args for k in ("x", "y", "w", "h")):
+            gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            gx = min(999, gx)
+            gy = min(999, gy)
+            gw = max(1, min(1000 - gx, round(float(args["w"]) * cw / 1000.0)))
+            gh = max(1, min(1000 - gy, round(float(args["h"]) * ch / 1000.0)))
+            args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "draw_circle":
+        if all(k in args for k in ("x", "y", "r")):
+            gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            if src_width > 0 and src_height > 0:
+                scale_r = min(cw / 1000.0 * src_width, ch / 1000.0 * src_height) / min(src_width, src_height)
+            else:
+                scale_r = min(cw, ch) / 1000.0
+            gr = max(1, min(500, round(float(args["r"]) * scale_r)))
+            args["x"], args["y"], args["r"] = gx, gy, gr
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    if verb == "draw_ink":
+        pts = args.get("points")
+        if isinstance(pts, list) and pts:
+            args["points"] = [map_crop_region_norm_to_global_norm(px, py, crop_region) for px, py in pts]
+            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
+        return cmd
+
+    return cmd
+
+
 def remap_dsl_command_from_crop(
     cmd: ActionCommand,
     crop_box: tuple[int, int, int, int],
@@ -796,61 +1110,12 @@ def remap_dsl_command_from_crop(
     action history, protocol serialization, and native executors always operate on
     full-screen coordinates.
     """
-    x1, y1, x2, y2 = crop_box
-    crop_w = max(1, x2 - x1)
-    crop_h = max(1, y2 - y1)
-    sw = max(1, int(src_width))
-    sh = max(1, int(src_height))
-    args = dict(cmd.args)
-    verb = cmd.verb
-
-    if verb in ("click", "double_click", "right_click", "move", "scroll", "draw_label", "callout"):
-        if "x" in args and "y" in args:
-            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
-            args["x"], args["y"] = gx, gy
-            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
-        return cmd
-
-    if verb == "inspect":
-        if "x" in args and "y" in args:
-            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
-            args["x"], args["y"] = gx, gy
-            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
-        return cmd
-
-    if verb in ("drag", "draw_arrow", "draw_line"):
-        if all(k in args for k in ("x1", "y1", "x2", "y2")):
-            gx1, gy1 = map_crop_norm_to_global_norm(args["x1"], args["y1"], crop_box, sw, sh)
-            gx2, gy2 = map_crop_norm_to_global_norm(args["x2"], args["y2"], crop_box, sw, sh)
-            args["x1"], args["y1"], args["x2"], args["y2"] = gx1, gy1, gx2, gy2
-            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
-        return cmd
-
-    if verb in ("draw_box", "copy"):
-        if all(k in args for k in ("x", "y", "w", "h")):
-            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
-            gw = max(1, min(1000 - gx, round(float(args["w"]) * crop_w / sw)))
-            gh = max(1, min(1000 - gy, round(float(args["h"]) * crop_h / sh)))
-            args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh
-            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
-        return cmd
-
-    if verb == "draw_circle":
-        if all(k in args for k in ("x", "y", "r")):
-            gx, gy = map_crop_norm_to_global_norm(args["x"], args["y"], crop_box, sw, sh)
-            gr = max(1, min(500, round(float(args["r"]) * min(crop_w, crop_h) / min(sw, sh))))
-            args["x"], args["y"], args["r"] = gx, gy, gr
-            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
-        return cmd
-
-    if verb == "draw_ink":
-        pts = args.get("points")
-        if isinstance(pts, list) and pts:
-            args["points"] = [map_crop_norm_to_global_norm(px, py, crop_box, sw, sh) for px, py in pts]
-            return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
-        return cmd
-
-    return cmd
+    return remap_dsl_command_from_crop_region(
+        cmd,
+        crop_box_to_crop_region(crop_box, src_width, src_height),
+        src_width=max(1, int(src_width)),
+        src_height=max(1, int(src_height)),
+    )
 
 
 def remap_dsl_command_from_mosaic(cmd: ActionCommand, mosaic: Any) -> tuple[ActionCommand, str | None]:
@@ -859,11 +1124,26 @@ def remap_dsl_command_from_mosaic(cmd: ActionCommand, mosaic: Any) -> tuple[Acti
     Returns `(mapped_cmd, error)` where `error` is:
     - `None` when mapped cleanly inside the active display pane (or command carries no coordinates);
     - `"read_only_display"` when any coordinate lands on a read-only reference thumbnail;
-    - `"inspect_readonly_thumb"` when `inspect X Y` targets a read-only reference thumbnail;
+    - `"inspect_readonly_thumb"` when `inspect X Y` or `inspect X Y W H` targets a read-only reference thumbnail;
     - `"off_target_window"` when a coordinate lands in the non-interactive gutter.
     """
     args = dict(cmd.args)
     verb = cmd.verb
+
+    if verb == "inspect" and all(k in args for k in ("x", "y", "w", "h")):
+        x0, y0 = int(args["x"]), int(args["y"])
+        w0, h0 = int(args["w"]), int(args["h"])
+        h_tl = mosaic.map_point(x0, y0)
+        h_br = mosaic.map_point(min(1000, x0 + max(0, w0)), min(1000, y0 + max(0, h0)))
+        if h_tl.kind == "thumbnail" or h_br.kind == "thumbnail":
+            return cmd, "inspect_readonly_thumb"
+        if h_tl.kind != "active" or h_tl.x_norm is None or h_tl.y_norm is None:
+            return cmd, "off_target_window"
+        gx, gy = h_tl.x_norm, h_tl.y_norm
+        gw = max(1, min(1000 - gx, round(float(w0) * mosaic.canvas_width / max(1, mosaic.main_width))))
+        gh = max(1, min(1000 - gy, round(float(h0) * mosaic.canvas_height / max(1, mosaic.main_height))))
+        args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh
+        return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw)), None
 
     if verb in ("click", "double_click", "right_click", "move", "scroll", "inspect", "draw_label", "callout"):
         if "x" not in args or "y" not in args:
@@ -1090,6 +1370,7 @@ def scale_frame(
     cursor_norm: tuple[int, int] | None = None,
     max_bytes: int | None = None,
     crop_focus_norm: tuple[int, int] | None = None,
+    crop_region_norm: tuple[int, int, int, int] | None = None,
     crop_frac: float = ROI_CROP_FRACTION,
 ) -> ScaledFrame:
     """Scale a full-screen frame (or focused local ROI crop) to 32x32-aligned tiles.
@@ -1098,7 +1379,7 @@ def scale_frame(
     a smooth resolution ladder so frames stay strictly below the upstream wire limit
     without silently collapsing straight from inspect to cruise.
     """
-    is_crop = crop_focus_norm is not None
+    is_crop = crop_focus_norm is not None or crop_region_norm is not None
     default_budget = (
         ROI_CROP_TOKEN_BUDGET if is_crop else (INSPECT_TOKEN_BUDGET if tier == "inspect" else CRUISE_TOKEN_BUDGET)
     )
@@ -1127,10 +1408,22 @@ def scale_frame(
         src_w, src_h = rgb.size
 
     crop_box: tuple[int, int, int, int] | None = None
+    crop_region: tuple[float, float, float, float] | None = None
     work_rgb = rgb
     work_w, work_h = src_w, src_h
-    if crop_focus_norm is not None:
+    if crop_region_norm is not None:
+        rx, ry, rw, rh = crop_region_norm
+        x1 = max(0, min(src_w - 1, int(round((max(0.0, min(1000.0, float(rx))) / 1000.0) * src_w))))
+        y1 = max(0, min(src_h - 1, int(round((max(0.0, min(1000.0, float(ry))) / 1000.0) * src_h))))
+        x2 = max(x1 + 1, min(src_w, int(round((max(0.0, min(1000.0, float(rx + rw))) / 1000.0) * src_w))))
+        y2 = max(y1 + 1, min(src_h, int(round((max(0.0, min(1000.0, float(ry + rh))) / 1000.0) * src_h))))
+        crop_box = (x1, y1, x2, y2)
+        crop_region = crop_box_to_crop_region(crop_box, src_w, src_h)
+        work_rgb = rgb.crop(crop_box)
+        work_w, work_h = work_rgb.size
+    elif crop_focus_norm is not None:
         crop_box = compute_roi_crop_box(src_w, src_h, crop_focus_norm, crop_frac=crop_frac)
+        crop_region = crop_box_to_crop_region(crop_box, src_w, src_h)
         work_rgb = rgb.crop(crop_box)
         work_w, work_h = work_rgb.size
 
@@ -1159,6 +1452,7 @@ def scale_frame(
             subsampling=used_sub,
             downgraded=downgraded,
             crop_box=crop_box,
+            crop_region=crop_region,
         )
 
     dst_w, dst_h, tiles = compute_tile_dimensions(work_w, work_h, budget_tokens=budget)
@@ -1182,6 +1476,7 @@ def scale_frame(
         subsampling=used_sub,
         downgraded=False,
         crop_box=crop_box,
+        crop_region=crop_region,
     )
 
 
@@ -1197,8 +1492,9 @@ def ensure_realtime_image_cap(
     raw = getattr(frame, "jpeg", None)
     if not isinstance(raw, (bytes, bytearray)) or len(raw) <= max_bytes:
         return frame
+    has_crop = frame.crop_box is not None or frame.crop_region is not None
     tier_cap = (
-        (ROI_CROP_TOKEN_BUDGET if frame.crop_box is not None else INSPECT_REALTIME_TOKEN_BUDGET)
+        (ROI_CROP_TOKEN_BUDGET if has_crop else INSPECT_REALTIME_TOKEN_BUDGET)
         if frame.tier == "inspect"
         else CRUISE_TOKEN_BUDGET
     )
@@ -1218,6 +1514,7 @@ def ensure_realtime_image_cap(
         src_height=frame.src_height,
         requested_tier=frame.requested_tier or frame.tier,
         crop_box=frame.crop_box,
+        crop_region=frame.crop_region,
         downgraded=reencoded.downgraded or (frame.tiles > 0 and reencoded.tiles < frame.tiles),
     )
 
@@ -1358,6 +1655,10 @@ class TileDiffDetector:
 
     def post_click_change(self, before: Any, after: Any) -> tuple[bool, bool]:
         """Report a meaningful change or a small interior repaint after the local ROI check."""
+        # One changed tile on a 32x32 grid is 1/1024 = 0.0009765625 (< 0.001);
+        # use half a tile as the floor so single-tile remote updates (e.g. a
+        # single display digit) register without lowering edge/clock filtering.
+        single_tile_floor = 0.5 / max(1, self.grid_cols * self.grid_rows)
         ratio = self._reported_ratio(before, after)
         grids = None
         if ratio is None:
@@ -1367,12 +1668,12 @@ class TileDiffDetector:
             ratio = self._rgb_ratio(*grids)
         if ratio >= self.changed_tile_ratio:
             return True, False
-        if ratio < 0.001:
+        if ratio < single_tile_floor:
             return False, False
         # A client-reported fraction cannot tell a result digit from a clock tick.
         if grids is None:
             grids = self._rgb_grid(before), self._rgb_grid(after)
-        return False, self._rgb_ratio(*grids, interior_only=True) >= 0.001
+        return False, self._rgb_ratio(*grids, interior_only=True) >= single_tile_floor
 
     def _reported_ratio(self, before: Any, after: Any) -> float | None:
         if (

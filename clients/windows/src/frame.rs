@@ -279,6 +279,355 @@ fn clamp_rect(r: [f64; 4], w: u32, h: u32) -> Option<[u32; 4]> {
     (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
+/// On-screen top-level window in global desktop pixels (front-to-back Z-order),
+/// mirroring macOS `ScreenCapturer.VisibleWindow` for Funnel L1/L2 ROI framing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleWindow {
+    pub pid: u32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+fn bias_roi_axis(lo: &mut f64, hi: &mut f64, win_lo: f64, win_hi: f64, limit: f64) {
+    let roi_len = *hi - *lo;
+    let win_len = win_hi - win_lo;
+    if win_len <= roi_len {
+        let pad = ((roi_len - win_len) / 2.0).floor().min(12.0);
+        let target_lo = (win_lo - pad).max(0.0);
+        let target_hi = (win_hi + pad).min(limit);
+        if *lo > target_lo {
+            *lo = target_lo;
+            *hi = *lo + roi_len;
+        } else if *hi < target_hi {
+            *hi = target_hi;
+            *lo = *hi - roi_len;
+        }
+    } else if *lo < win_lo {
+        *lo = win_lo;
+        *hi = *lo + roi_len;
+    } else if *hi > win_hi {
+        *hi = win_hi;
+        *lo = *hi - roi_len;
+    }
+    if *lo < 0.0 {
+        *hi -= *lo;
+        *lo = 0.0;
+    }
+    if *hi > limit {
+        *lo -= *hi - limit;
+        *hi = limit;
+    }
+    *lo = lo.floor().max(0.0);
+    *hi = hi.ceil().max(*lo + 1.0).min(limit);
+}
+
+/// Resolve a `0..1000` normalized `[x, y, w, h]` sub-region inside `surface_region`
+/// (`[x, y, w, h]` in global desktop pixels) into pixel-aligned `[x0, y0, cw, ch]`
+/// bounds of a `(full_w, full_h)` native capture buffer and the authoritative
+/// normalized `crop_region` (`0.0..=1000.0`).
+///
+/// Aligned 1:1 with macOS `ScreenCapturer.resolveROIPixelBounds`:
+/// - For Funnel L0 -> L1 window-discovery requests (`req_w >= 45% && req_h >= 45%`),
+///   resolves the topmost visible on-screen window in Z-order containing the focus
+///   center (with 48-DIP edge-miss rescue onto a foreground compact window or
+///   desktop near-miss). Non-fullscreen windows (`< 72%` area) are framed
+///   deterministically around the complete window locked to the shared display's
+///   aspect ratio with a 620-tile (`620 * 1024 px`) 1:1 floor, preventing portrait
+///   distortion in DashScope realtime video streams and guaranteeing identical
+///   coordinate mappings across consecutive steps. Maximized windows keep the
+///   ~50% regional crop biased inside window bounds.
+/// - For Funnel L1 -> L2 deep sub-region requests (`< 45%` on either axis), never
+///   re-expands back out to the full window; preserves requested sub-region size
+///   while trimming off-window waste.
+pub fn resolve_roi_pixel_bounds(
+    full_w: u32,
+    full_h: u32,
+    surface_region: [f64; 4],
+    dpi: u32,
+    norm_region: [u32; 4],
+    visible_windows: &[VisibleWindow],
+    preferred_pid: Option<u32>,
+) -> Result<([u32; 4], [f64; 4]), String> {
+    if full_w == 0 || full_h == 0 || surface_region[2] <= 0.0 || surface_region[3] <= 0.0 {
+        return Err("capture: empty source frame for ROI crop".into());
+    }
+    let [rx, ry, rw, rh] = norm_region;
+    if rx >= 1000 || ry >= 1000 || rw == 0 || rh == 0 || rw > 1000 || rh > 1000 {
+        return Err("capture: invalid normalized ROI region".into());
+    }
+    let sw = full_w as f64;
+    let sh = full_h as f64;
+    let nx1 = rx as f64;
+    let ny1 = ry as f64;
+    let nx2 = (rx.saturating_add(rw)).min(1000) as f64;
+    let ny2 = (ry.saturating_add(rh)).min(1000) as f64;
+    if nx2 <= nx1 || ny2 <= ny1 {
+        return Err("capture: empty normalized ROI region".into());
+    }
+
+    let mut px1 = ((nx1 / 1000.0) * sw).floor();
+    let mut py1 = ((ny1 / 1000.0) * sh).floor();
+    let mut px2 = ((nx2 / 1000.0) * sw).ceil();
+    let mut py2 = ((ny2 / 1000.0) * sh).ceil();
+
+    let min_w = sw.min(32.0);
+    let min_h = sh.min(32.0);
+    if px2 - px1 < min_w {
+        let cx = (px1 + px2) / 2.0;
+        px1 = (cx - min_w / 2.0).floor();
+        px2 = px1 + min_w;
+    }
+    if py2 - py1 < min_h {
+        let cy = (py1 + py2) / 2.0;
+        py1 = (cy - min_h / 2.0).floor();
+        py2 = py1 + min_h;
+    }
+    if px1 < 0.0 {
+        px2 -= px1;
+        px1 = 0.0;
+    }
+    if py1 < 0.0 {
+        py2 -= py1;
+        py1 = 0.0;
+    }
+    if px2 > sw {
+        px1 -= px2 - sw;
+        px2 = sw;
+    }
+    if py2 > sh {
+        py1 -= py2 - sh;
+        py2 = sh;
+    }
+    px1 = px1.max(0.0);
+    py1 = py1.max(0.0);
+    px2 = px2.max(px1 + 1.0).min(sw);
+    py2 = py2.max(py1 + 1.0).min(sh);
+
+    if !visible_windows.is_empty() {
+        let center_x = (px1 + px2) / 2.0;
+        let center_y = (py1 + py2) / 2.0;
+        let req_w = px2 - px1;
+        let req_h = py2 - py1;
+        let scale_x = sw / surface_region[2];
+        let scale_y = sh / surface_region[3];
+        let dpi_scale = (dpi.max(96) as f64) / 96.0;
+        let total_area = (sw * sh).max(1.0);
+
+        #[derive(Clone, Copy)]
+        struct ClippedWin {
+            pid: u32,
+            x1: f64,
+            y1: f64,
+            x2: f64,
+            y2: f64,
+            area_frac: f64,
+        }
+        impl ClippedWin {
+            fn w(self) -> f64 {
+                self.x2 - self.x1
+            }
+            fn h(self) -> f64 {
+                self.y2 - self.y1
+            }
+        }
+
+        let clipped: Vec<ClippedWin> = visible_windows
+            .iter()
+            .filter_map(|win| {
+                if win.w <= 0.0 || win.h <= 0.0 || ![win.x, win.y, win.w, win.h].into_iter().all(f64::is_finite) {
+                    return None;
+                }
+                let wx1 = ((win.x - surface_region[0]) * scale_x).floor().max(0.0);
+                let wy1 = ((win.y - surface_region[1]) * scale_y).floor().max(0.0);
+                let wx2 = ((win.x + win.w - surface_region[0]) * scale_x).ceil().min(sw);
+                let wy2 = ((win.y + win.h - surface_region[1]) * scale_y).ceil().min(sh);
+                if wx2 - wx1 < 32.0 || wy2 - wy1 < 32.0 {
+                    return None;
+                }
+                Some(ClippedWin {
+                    pid: win.pid,
+                    x1: wx1,
+                    y1: wy1,
+                    x2: wx2,
+                    y2: wy2,
+                    area_frac: ((wx2 - wx1) * (wy2 - wy1)) / total_area,
+                })
+            })
+            .collect();
+
+        let is_non_fullscreen = |w: ClippedWin| w.area_frac < 0.72 && !(w.w() >= sw * 0.88 && w.h() >= sh * 0.85);
+        let distance_dip = |x: f64, y: f64, w: ClippedWin| -> f64 {
+            let dx = (w.x1 - x).max(x - w.x2).max(0.0) / (scale_x * dpi_scale).max(1e-6);
+            let dy = (w.y1 - y).max(y - w.y2).max(0.0) / (scale_y * dpi_scale).max(1e-6);
+            dx.hypot(dy)
+        };
+
+        let is_window_snap_request = req_w >= sw * 0.45 && req_h >= sh * 0.45;
+        if is_window_snap_request {
+            let direct_idx = clipped
+                .iter()
+                .position(|w| center_x >= w.x1 && center_x <= w.x2 && center_y >= w.y1 && center_y <= w.y2);
+            let mut chosen = direct_idx.map(|i| clipped[i]);
+            let edge_clamped = px1 <= 0.0 || px2 >= sw || py1 <= 0.0 || py2 >= sh;
+
+            if let Some(idx) = direct_idx {
+                if !is_non_fullscreen(clipped[idx])
+                    && let Some(pref) = preferred_pid
+                    && pref > 0
+                {
+                    let fg_compact = |w: &&ClippedWin| w.pid == pref && w.area_frac < 0.50;
+                    if let Some(&near) = clipped[..idx]
+                        .iter()
+                        .filter(fg_compact)
+                        .find(|w| distance_dip(center_x, center_y, **w) <= 48.0)
+                    {
+                        chosen = Some(near);
+                    } else if edge_clamped
+                        && let Some(&inside) = clipped[..idx].iter().filter(fg_compact).find(|w| {
+                            let wcx = (w.x1 + w.x2) / 2.0;
+                            let wcy = (w.y1 + w.y2) / 2.0;
+                            wcx >= px1 && wcx <= px2 && wcy >= py1 && wcy <= py2
+                        })
+                    {
+                        chosen = Some(inside);
+                    }
+                }
+            } else if let Some(&near) = clipped
+                .iter()
+                .filter(|w| is_non_fullscreen(**w) && distance_dip(center_x, center_y, **w) <= 48.0)
+                .min_by(|a, b| distance_dip(center_x, center_y, **a).total_cmp(&distance_dip(center_x, center_y, **b)))
+            {
+                chosen = Some(near);
+            }
+
+            if let Some(win) = chosen {
+                if is_non_fullscreen(win) {
+                    let pad_px = (8.0 * dpi_scale).round().clamp(12.0, 24.0);
+                    let win_pad_x1 = (win.x1 - pad_px).floor().max(0.0);
+                    let win_pad_y1 = (win.y1 - pad_px).floor().max(0.0);
+                    let win_pad_x2 = (win.x2 + pad_px).ceil().min(sw);
+                    let win_pad_y2 = (win.y2 + pad_px).ceil().min(sh);
+                    let padded_w = (win_pad_x2 - win_pad_x1).max(32.0);
+                    let padded_h = (win_pad_y2 - win_pad_y1).max(32.0);
+
+                    // Preserve the shared display's aspect ratio with a 620-tile 1:1 minimum
+                    // floor so Realtime video streams locked to the initial landscape cruise
+                    // grid never center-crop, pillarbox, or stretch portrait windows.
+                    let screen_ar = sw / sh.max(1.0);
+                    let min_native_pixels = 620.0 * 1024.0;
+                    let floor_w = sw.min((min_native_pixels * screen_ar).sqrt().ceil());
+                    let floor_h = sh.min((min_native_pixels / screen_ar.max(0.1)).sqrt().ceil());
+                    let target_w = sw.min(floor_w.max(padded_w.max((padded_h * screen_ar).ceil())));
+                    let target_h = sh.min(floor_h.max(padded_h.max((padded_w / screen_ar.max(0.1)).ceil())));
+                    let wcx = (win_pad_x1 + win_pad_x2) / 2.0;
+                    let wcy = (win_pad_y1 + win_pad_y2) / 2.0;
+                    let mut fx1 = (wcx - target_w / 2.0).floor();
+                    let mut fx2 = fx1 + target_w;
+                    if fx1 < 0.0 {
+                        fx2 -= fx1;
+                        fx1 = 0.0;
+                    }
+                    if fx2 > sw {
+                        fx1 -= fx2 - sw;
+                        fx2 = sw;
+                    }
+                    let mut fy1 = (wcy - target_h / 2.0).floor();
+                    let mut fy2 = fy1 + target_h;
+                    if fy1 < 0.0 {
+                        fy2 -= fy1;
+                        fy1 = 0.0;
+                    }
+                    if fy2 > sh {
+                        fy1 -= fy2 - sh;
+                        fy2 = sh;
+                    }
+
+                    px1 = fx1.floor().max(0.0);
+                    py1 = fy1.floor().max(0.0);
+                    px2 = fx2.ceil().max(px1 + 1.0).min(sw);
+                    py2 = fy2.ceil().max(py1 + 1.0).min(sh);
+                } else {
+                    bias_roi_axis(&mut px1, &mut px2, win.x1, win.x2, sw);
+                    bias_roi_axis(&mut py1, &mut py2, win.y1, win.y2, sh);
+                }
+            }
+        } else if let Some(&win) = clipped
+            .iter()
+            .find(|w| center_x >= w.x1 && center_x <= w.x2 && center_y >= w.y1 && center_y <= w.y2)
+        {
+            // Funnel L1 -> L2 deep sub-region: never re-expand to full window; only trim waste.
+            bias_roi_axis(&mut px1, &mut px2, win.x1, win.x2, sw);
+            bias_roi_axis(&mut py1, &mut py2, win.y1, win.y2, sh);
+        }
+    }
+
+    let x0 = px1.max(0.0) as u32;
+    let y0 = py1.max(0.0) as u32;
+    let x1 = (px2.min(sw) as u32).max(x0.saturating_add(1)).min(full_w);
+    let y1 = (py2.min(sh) as u32).max(y0.saturating_add(1)).min(full_h);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let crop_region = [
+        (x0 as f64 / sw) * 1000.0,
+        (y0 as f64 / sh) * 1000.0,
+        (cw as f64 / sw) * 1000.0,
+        (ch as f64 / sh) * 1000.0,
+    ];
+    Ok(([x0, y0, cw, ch], crop_region))
+}
+
+/// Crop a `0..1000` normalized `[x, y, w, h]` sub-region directly from a native
+/// physical-pixel [`Bgra`] frame with Z-order Funnel L1/L2 window awareness.
+pub fn crop_roi_with_windows(
+    src: &Bgra,
+    surface_region: [f64; 4],
+    dpi: u32,
+    norm_region: [u32; 4],
+    visible_windows: &[VisibleWindow],
+    preferred_pid: Option<u32>,
+) -> Result<(Bgra, [f64; 4]), String> {
+    let ([x0, y0, cw, ch], crop_region) = resolve_roi_pixel_bounds(
+        src.width,
+        src.height,
+        surface_region,
+        dpi,
+        norm_region,
+        visible_windows,
+        preferred_pid,
+    )?;
+    let mut data = Vec::with_capacity(cw as usize * ch as usize * 4);
+    for row in y0..y0 + ch {
+        let start = (row as usize * src.width as usize + x0 as usize) * 4;
+        data.extend_from_slice(&src.data[start..start + cw as usize * 4]);
+    }
+    Ok((
+        Bgra {
+            width: cw,
+            height: ch,
+            data,
+        },
+        crop_region,
+    ))
+}
+
+/// Crop a `0..1000` normalized `[x, y, w, h]` sub-region directly from a native
+/// physical-pixel [`Bgra`] frame without widening beyond `src`.
+///
+/// Returns `(cropped_bgra, crop_region_norm)` where `crop_region_norm` is the
+/// exact clamped & pixel-aligned `[x, y, w, h]` in `0.0..=1000.0` coordinates.
+pub fn crop_roi_norm(src: &Bgra, norm_region: [u32; 4]) -> Result<(Bgra, [f64; 4]), String> {
+    crop_roi_with_windows(
+        src,
+        [0.0, 0.0, src.width as f64, src.height as f64],
+        96,
+        norm_region,
+        &[],
+        None,
+    )
+}
+
 /// The part of `src` (whose top-left pixel is at global `origin`) inside
 /// `region` (global pixels).
 pub fn crop(src: &Bgra, origin: [f64; 2], region: [f64; 4]) -> Result<Bgra, String> {
@@ -1194,5 +1543,142 @@ mod tests {
             gpu_monitor_cache_action(false, false, false, 0),
             GpuMonitorCacheAction::Readback { next_dirty: false }
         );
+    }
+
+    #[test]
+    fn crop_roi_norm_extracts_exact_native_pixels_and_clamps_bounds() {
+        let mut src = Bgra::black(3840, 2160);
+        // Paint a distinct marker pixel at (1000, 600).
+        let idx = (600usize * 3840 + 1000) * 4;
+        src.data[idx..idx + 4].copy_from_slice(&[11, 22, 33, 255]);
+
+        let (cropped, meta) = crop_roi_norm(&src, [200, 200, 260, 280]).unwrap();
+        assert!(cropped.width >= 995 && cropped.width <= 1005);
+        assert!(cropped.height >= 600 && cropped.height <= 610);
+        let ox = ((meta[0] / 1000.0) * 3840.0).round() as u32;
+        let oy = ((meta[1] / 1000.0) * 2160.0).round() as u32;
+        let local_idx = ((600 - oy) as usize * cropped.width as usize + (1000 - ox) as usize) * 4;
+        assert_eq!(&cropped.data[local_idx..local_idx + 4], &[11, 22, 33, 255]);
+        assert!(meta[0] + meta[2] <= 1000.001);
+        assert!(meta[1] + meta[3] <= 1000.001);
+
+        // Edge overshoot clamps inside src and preserves minimum 32x32 window.
+        let (edge, edge_meta) = crop_roi_norm(&src, [998, 998, 50, 50]).unwrap();
+        assert!(edge.width >= 32 && edge.height >= 32);
+        assert!(edge_meta[0] + edge_meta[2] <= 1000.001);
+        assert!(edge_meta[1] + edge_meta[3] <= 1000.001);
+
+        // Invalid shapes fail cleanly.
+        assert!(crop_roi_norm(&src, [100, 100, 0, 100]).is_err());
+        assert!(crop_roi_norm(&src, [1000, 100, 50, 50]).is_err());
+    }
+
+    #[test]
+    fn resolve_roi_funnel_l1_frames_compact_portrait_window_with_landscape_ar_and_determinism() {
+        // 2880x1800 @ 150% DPI (144) laptop display with a compact portrait window (e.g. 520x820 px).
+        let surface = [0.0, 0.0, 2880.0, 1800.0];
+        let compact = VisibleWindow {
+            pid: 200,
+            x: 1080.0,
+            y: 360.0,
+            w: 520.0,
+            h: 820.0,
+        };
+        let background = VisibleWindow {
+            pid: 100,
+            x: 0.0,
+            y: 0.0,
+            w: 2880.0,
+            h: 1800.0,
+        };
+        let wins = [compact, background];
+
+        // Clicking two different controls inside the same compact window (both L1 >=45% requests)
+        // must produce IDENTICAL crop bounds enclosing 100% of the window with landscape AR.
+        let ([x1, y1, w1, h1], crop1) =
+            resolve_roi_pixel_bounds(2880, 1800, surface, 144, [150, 100, 500, 500], &wins, Some(200)).unwrap();
+        let ([x2, y2, w2, h2], crop2) =
+            resolve_roi_pixel_bounds(2880, 1800, surface, 144, [240, 280, 500, 500], &wins, Some(200)).unwrap();
+
+        assert_eq!([x1, y1, w1, h1], [x2, y2, w2, h2]);
+        assert_eq!(crop1, crop2);
+        // Encloses 100% of the compact window + padding:
+        assert!(x1 as f64 <= compact.x - 12.0);
+        assert!(y1 as f64 <= compact.y - 12.0);
+        assert!((x1 + w1) as f64 >= compact.x + compact.w + 12.0);
+        assert!((y1 + h1) as f64 >= compact.y + compact.h + 12.0);
+        // Preserves shared display landscape aspect ratio (~1.60) and >= 620-tile 1:1 floor:
+        let ar = w1 as f64 / h1 as f64;
+        assert!((ar - (2880.0 / 1800.0)).abs() <= 0.03, "unexpected AR {ar}");
+        assert!((w1 as u64) * (h1 as u64) >= 620 * 1024);
+    }
+
+    #[test]
+    fn resolve_roi_funnel_l1_z_order_edge_miss_and_desktop_rescue_align_with_mac() {
+        let surface = [0.0, 0.0, 1920.0, 1080.0];
+        let fg_compact = VisibleWindow {
+            pid: 77,
+            x: 700.0,
+            y: 220.0,
+            w: 360.0,
+            h: 540.0,
+        };
+        let bg_full = VisibleWindow {
+            pid: 55,
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+
+        // 1) Rough click lands 30px outside foreground compact window onto maximized background window:
+        //    edge-miss rescue snaps to `preferred_pid` compact window!
+        let center_x_norm = ((670.0_f64 / 1920.0) * 1000.0).round() as u32;
+        let center_y_norm = ((490.0_f64 / 1080.0) * 1000.0).round() as u32;
+        let req = [
+            center_x_norm.saturating_sub(250),
+            center_y_norm.saturating_sub(250),
+            500,
+            500,
+        ];
+        let ([rx, ry, rw, rh], _) =
+            resolve_roi_pixel_bounds(1920, 1080, surface, 96, req, &[fg_compact, bg_full], Some(77)).unwrap();
+        assert!(rx as f64 <= fg_compact.x);
+        assert!(ry as f64 <= fg_compact.y);
+        assert!((rx + rw) as f64 >= fg_compact.x + fg_compact.w);
+        assert!((ry + rh) as f64 >= fg_compact.y + fg_compact.h);
+
+        // 2) Rough click lands on empty desktop within 48 DIPs of a compact window: rescues onto window.
+        let ([dx, dy, dw, dh], _) =
+            resolve_roi_pixel_bounds(1920, 1080, surface, 96, req, &[fg_compact], None).unwrap();
+        assert_eq!([dx, dy, dw, dh], [rx, ry, rw, rh]);
+
+        // 3) Maximized window with no foreground compact window keeps ~50% regional crop (never expands to 100%).
+        let ([_, _, mw, mh], _) =
+            resolve_roi_pixel_bounds(1920, 1080, surface, 96, [200, 200, 500, 500], &[bg_full], Some(55)).unwrap();
+        assert!((mw as i32 - 960).abs() <= 4);
+        assert!((mh as i32 - 540).abs() <= 4);
+    }
+
+    #[test]
+    fn resolve_roi_funnel_l2_narrow_subregion_never_reexpands_to_full_window() {
+        let surface = [0.0, 0.0, 2560.0, 1440.0];
+        let win = VisibleWindow {
+            pid: 99,
+            x: 400.0,
+            y: 120.0,
+            w: 900.0,
+            h: 960.0,
+        };
+        // L2 drill request (<45% width and height): must preserve requested ~25% box, never expand back to 900x960.
+        let ([lx, ly, lw, lh], crop) =
+            resolve_roi_pixel_bounds(2560, 1440, surface, 120, [250, 250, 240, 240], &[win], Some(99)).unwrap();
+        let req_w = (0.24_f64 * 2560.0).round() as i32;
+        let req_h = (0.24_f64 * 1440.0).round() as i32;
+        assert!((lw as i32 - req_w).abs() <= 4, "L2 width re-expanded: {lw} vs {req_w}");
+        assert!((lh as i32 - req_h).abs() <= 4, "L2 height re-expanded: {lh} vs {req_h}");
+        assert!(lx as f64 >= win.x - 1.0 && (lx + lw) as f64 <= win.x + win.w + 1.0);
+        assert!(ly as f64 >= win.y - 1.0 && (ly + lh) as f64 <= win.y + win.h + 1.0);
+        assert!(crop[2] < 300.0 && crop[3] < 300.0);
     }
 }

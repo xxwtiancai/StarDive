@@ -835,6 +835,10 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         return "close", out
 
     preset = args.get("preset")
+    if preset is not None and preset not in ("countdown", "stopwatch", "checklist", "keyvalue", "choices"):
+        raise SurfaceValidationError(
+            f"unsupported ui preset: {preset!r}; allowed: countdown, stopwatch, checklist, keyvalue, choices"
+        )
     if preset == "countdown":
         raw_dur = args.get("duration_ms")
         if raw_dur is None and args.get("duration_s") is not None:

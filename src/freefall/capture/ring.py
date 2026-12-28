@@ -37,6 +37,25 @@ class FrameRing:
         self._wake(waiters)
         return frame
 
+    def pop_seq(self, seq: int) -> Frame | None:
+        """Remove and return the frame with `seq`, preserving the monotonic `_seq` high-water mark."""
+        with self._lock:
+            removed: Frame | None = None
+            for f in self._frames:
+                if f.seq == seq:
+                    removed = f
+                    self._frames.remove(f)
+                    break
+            if removed is None:
+                return None
+            if removed.changed:
+                if self.changes > 0:
+                    self.changes -= 1
+                self.last_changed_t = next((f.t for f in reversed(self._frames) if f.changed), None)
+            waiters = self._take_waiters()
+        self._wake(waiters)
+        return removed
+
     def notify(self) -> None:
         """Wake readers after a kept frame changed in place (its metadata arrived
         after the pixels): a predicate may match it now without a new push."""

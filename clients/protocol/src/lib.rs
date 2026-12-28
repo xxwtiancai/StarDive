@@ -239,6 +239,8 @@ pub struct FrameMeta {
     pub diff_tiles: Option<Vec<[u32; 5]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_tile_overflow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_region: Option<[f64; 4]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -597,6 +599,8 @@ pub struct LiveActivity {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameRequest {
     pub max_edge: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[u32; 4]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

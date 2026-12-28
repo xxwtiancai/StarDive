@@ -492,6 +492,15 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         fields = _SEPARATOR.split(rest)
         if len(fields) == 2 and (coords := _coordinates(fields, 2)) is not None:
             return ActionCommand("inspect", {"x": coords[0], "y": coords[1]}, raw=raw)
+        if len(fields) == 4 and (coords := _coordinates(fields, 4)) is not None:
+            x, y, w, h = coords
+            if (x + w > 1000 or y + h > 1000) and w > x and h > y:
+                w, h = w - x, h - y
+            w = min(w, 1000 - x)
+            h = min(h, 1000 - y)
+            if w <= 0 or h <= 0:
+                return None
+            return ActionCommand("inspect", {"x": x, "y": y, "w": w, "h": h}, raw=raw)
         return None
 
     if verb == "load_history":

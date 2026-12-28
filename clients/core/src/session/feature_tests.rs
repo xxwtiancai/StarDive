@@ -586,6 +586,10 @@ fn windows_private_click_session_omits_frame_inspect_to_protect_proof_chain() {
         !caps.iter().any(|v| v == "frame.inspect"),
         "private_click session must not advertise frame.inspect"
     );
+    assert!(
+        !caps.iter().any(|v| v == "frame.inspect.region"),
+        "private_click session must not advertise frame.inspect.region"
+    );
     // Even if a peer sends `frame.request` during active Raixis-Qwen private_click,
     // it must be ignored so private_chain & bound_text stay intact.
     c.start_live(Some("raixis-realtime:qwen3.8-omni-flash-realtime"), false)
@@ -603,6 +607,196 @@ fn windows_private_click_session_omits_frame_inspect_to_protect_proof_chain() {
     .unwrap();
     let _ = c.pump(Duration::ZERO).unwrap();
     assert!(!c.has_pending_inspect());
+}
+
+struct InspectRegionCap {
+    regions: Rc<RefCell<Vec<Option<[u32; 4]>>>>,
+    last_crop: Option<[f64; 4]>,
+}
+
+impl Capture for InspectRegionCap {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        vec![DisplayInfo {
+            id: 1,
+            width_pt: 3840.0,
+            height_pt: 2160.0,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+        }]
+    }
+    fn display_bounds(&self, id: u32) -> Option<[f64; 4]> {
+        (id == 1).then_some([0.0, 0.0, 3840.0, 2160.0])
+    }
+    fn windows(&self) -> Vec<crate::privacy::WindowInfo> {
+        vec![]
+    }
+    fn grab(&mut self, d: u32, plan: &privacy::CapturePlan) -> Result<Frame, String> {
+        self.grab_with_options(d, plan, crate::backend::GrabOptions::default())
+            .map(|(f, _)| f)
+    }
+    fn supports_frame_inspect(&self) -> bool {
+        true
+    }
+    fn supports_frame_inspect_region(&self) -> bool {
+        true
+    }
+    fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
+        self.last_crop.take()
+    }
+    fn grab_with_options(
+        &mut self,
+        _: u32,
+        _: &privacy::CapturePlan,
+        opts: crate::backend::GrabOptions,
+    ) -> Result<(Frame, crate::backend::FrameCaptureTime), String> {
+        self.regions.borrow_mut().push(opts.inspect_region);
+        let (width, height) = if let Some([rx, ry, rw, rh]) = opts.inspect_region {
+            self.last_crop = Some([rx as f64, ry as f64, rw as f64, rh as f64]);
+            (992, 640)
+        } else {
+            self.last_crop = None;
+            (1920, 1080)
+        };
+        Ok((
+            Frame {
+                jpeg: fakes::FIXTURE_JPEG.to_vec(),
+                width,
+                height,
+                owner: None,
+            },
+            crate::backend::FrameCaptureTime::Unsupported,
+        ))
+    }
+}
+
+#[test]
+fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_full_surface_mappings() {
+    let (tx, mut peer) = mem_pair();
+    let (mut b, _) = fakes::backends(None);
+    let regions = Rc::new(RefCell::new(Vec::new()));
+    b.capture = Box::new(InspectRegionCap {
+        regions: Rc::clone(&regions),
+        last_crop: None,
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    let mut c = Client::new(cfg, tx, b);
+
+    peer.send_text(
+        json!({
+            "type": "session.created",
+            "id": "b1",
+            "session": "s1",
+            "ts": 0.1,
+            "data": {"session": "s1", "brain": "test", "mode": "drive", "modes": ["drive"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    c.start(Duration::from_secs(1)).unwrap();
+
+    let created = match peer.recv(Duration::ZERO).unwrap().unwrap() {
+        Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+        _ => panic!("expected session.create"),
+    };
+    let caps = created["data"]["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|v| v == "frame.inspect"));
+    assert!(caps.iter().any(|v| v == "frame.inspect.region"));
+
+    // Baseline full-surface frame (seq 1).
+    assert!(c.capture_once().unwrap());
+    let mut metas = Vec::new();
+    while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(t) = inc {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::FRAME_META {
+                metas.push(v["data"].clone());
+            }
+        }
+    }
+    assert_eq!(metas.len(), 1);
+    assert!(metas[0].get("crop_region").is_none());
+
+    // Invalid region is ignored cleanly.
+    peer.send_text(
+        json!({
+            "type": "frame.request",
+            "id": "r_bad",
+            "session": "s1",
+            "ts": 0.2,
+            "data": {"max_edge": 1280, "region": [100, 100, 0, 100]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = c.pump(Duration::ZERO).unwrap();
+    assert!(!c.has_pending_inspect());
+
+    // Valid region request flows through take_pending_inspect -> capture_inspect and emits crop_region.
+    peer.send_text(
+        json!({
+            "type": "frame.request",
+            "id": "r_roi",
+            "session": "s1",
+            "ts": 0.3,
+            "data": {"max_edge": 1280, "region": [120, 380, 330, 326]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = c.pump(Duration::ZERO).unwrap();
+    let edge = c.take_pending_inspect().unwrap();
+    assert_eq!(edge, 1280);
+    assert!(c.capture_inspect(edge).unwrap());
+    assert!(c.last_inspect_was_roi());
+
+    while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(t) = inc {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::FRAME_META {
+                metas.push(v["data"].clone());
+            }
+        }
+    }
+    assert_eq!(metas.len(), 2);
+    assert_eq!(metas[1]["width"], 992);
+    assert_eq!(metas[1]["height"], 640);
+    assert_eq!(metas[1]["crop_region"], json!([120.0, 380.0, 330.0, 326.0]));
+    assert!(metas[1].get("tile_grid").is_none());
+    assert!(metas[1].get("diff_tiles").is_none());
+    assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326])]);
+
+    // A newer full-surface frame.request (region: None) supersedes a queued ROI request instead of
+    // keeping the stale ROI region.
+    peer.send_text(
+        json!({
+            "type": "frame.request",
+            "id": "r_roi2",
+            "session": "s1",
+            "ts": 0.4,
+            "data": {"max_edge": 1280, "region": [200, 200, 400, 400]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    peer.send_text(
+        json!({
+            "type": "frame.request",
+            "id": "r_full",
+            "session": "s1",
+            "ts": 0.5,
+            "data": {"max_edge": 2048}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = c.pump(Duration::ZERO).unwrap();
+    let _ = c.pump(Duration::ZERO).unwrap();
+    let full_edge = c.take_pending_inspect().unwrap();
+    assert_eq!(full_edge, 2048);
+    assert!(c.capture_inspect(full_edge).unwrap());
+    assert!(!c.last_inspect_was_roi());
+    assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326]), None]);
 }
 
 #[test]

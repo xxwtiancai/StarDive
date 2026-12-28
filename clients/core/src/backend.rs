@@ -49,6 +49,9 @@ pub struct GrabOptions {
     pub timed: bool,
     /// Optional on-demand high-resolution long-edge cap (`frame.request.max_edge`).
     pub inspect_max_edge: Option<u32>,
+    /// Optional on-demand native ROI sub-region `[x, y, w, h]` on the `0..1000`
+    /// normalized grid of the shared surface (`frame.request.region`).
+    pub inspect_region: Option<[u32; 4]>,
     /// True when capturing a confirmed-unchanged post-action fallback frame
     /// after the idle confirmation window elapsed with zero new OS frames.
     pub idle_confirm: bool,
@@ -107,6 +110,16 @@ pub trait Capture {
     /// (`frame.inspect` capability / `frame.request` events).
     fn supports_frame_inspect(&self) -> bool {
         false
+    }
+    /// True when this backend supports on-demand native physical-pixel ROI
+    /// sub-region capture (`frame.inspect.region` capability / `frame.request.region`).
+    fn supports_frame_inspect_region(&self) -> bool {
+        false
+    }
+    /// Exact `[x, y, w, h]` normalized `0..1000` crop bounds of the last
+    /// on-demand ROI capture, cleared on read. `None` for full-surface frames.
+    fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
+        None
     }
     /// Capture one frame using explicit [`GrabOptions`] (timing and/or on-demand
     /// inspect resolution override). Backends that do not override this fall back

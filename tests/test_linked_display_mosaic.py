@@ -115,6 +115,10 @@ def test_remap_dsl_command_from_mosaic_covers_all_coord_verbs_and_rewrites_raw()
     c_insp, err = remap_dsl_command_from_mosaic(parse_dsl_line("inspect 400 250"), mosaic)
     assert err is None and c_insp.args["x"] == 500 and c_insp.args["y"] == 250
 
+    c_insp_box, err = remap_dsl_command_from_mosaic(parse_dsl_line("inspect 200 200 200 100"), mosaic)
+    assert err is None and c_insp_box.args == {"x": 250, "y": 200, "w": 250, "h": 100}
+    assert c_insp_box.raw == "inspect 250 200 250 100"
+
     # Thumbnail targets are strictly rejected across copy, drag, draw_*, and inspect (P1-4).
     _, err_copy_ro = remap_dsl_command_from_mosaic(parse_dsl_line("copy 900 250 50 50"), mosaic)
     assert err_copy_ro == "read_only_display"
@@ -122,6 +126,10 @@ def test_remap_dsl_command_from_mosaic_covers_all_coord_verbs_and_rewrites_raw()
     assert err_drag_ro == "read_only_display"
     _, err_insp_ro = remap_dsl_command_from_mosaic(parse_dsl_line("inspect 900 250"), mosaic)
     assert err_insp_ro == "inspect_readonly_thumb"
+    _, err_insp_box_overlap = remap_dsl_command_from_mosaic(parse_dsl_line("inspect 700 200 200 100"), mosaic)
+    assert err_insp_box_overlap == "inspect_readonly_thumb"
+    _, err_insp_box_ro = remap_dsl_command_from_mosaic(parse_dsl_line("inspect 850 200 100 100"), mosaic)
+    assert err_insp_box_ro == "inspect_readonly_thumb"
 
 
 class _MosaicStubAdapter(ModelSessionAdapter):

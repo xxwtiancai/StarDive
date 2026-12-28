@@ -1740,7 +1740,8 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
                 assert all("display_origin" not in text and "pt_per_px" not in text for text in sent)
-                assert "指代" in sent[0] and "click" in sent[0]
+                # Cursor deixis explanation lives once in static system prompt rather than repeating 90 chars per turn.
+                assert "表示语音结束时用户的鼠标位置" not in sent[0]
                 assert "cursor=" not in sent[1]
             else:
                 assert "cursor=" not in sent[0]

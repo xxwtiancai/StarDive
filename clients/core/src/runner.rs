@@ -470,13 +470,15 @@ pub fn run_with_output(
                         return Err("desktop capture refused".into());
                     }
                     if sent {
-                        let done = Instant::now();
-                        pacer.note_sent(done, c.last_frame_captured_at());
-                        if !pacer.has_action_boundary() {
-                            action_armed_at = None;
+                        if !c.last_inspect_was_roi() {
+                            let done = Instant::now();
+                            pacer.note_sent(done, c.last_frame_captured_at());
+                            if !pacer.has_action_boundary() {
+                                action_armed_at = None;
+                            }
+                            last = done;
+                            last_sample = done;
                         }
-                        last = done;
-                        last_sample = done;
                         continue;
                     }
                 }
@@ -952,13 +954,15 @@ fn wait_for_task_with_live<T: Transport>(
                 return Err("desktop capture refused".into());
             }
             if sent {
-                let done = Instant::now();
-                pacer.note_sent(done, c.last_frame_captured_at());
-                if !pacer.has_action_boundary() {
-                    action_armed_at = None;
+                if !c.last_inspect_was_roi() {
+                    let done = Instant::now();
+                    pacer.note_sent(done, c.last_frame_captured_at());
+                    if !pacer.has_action_boundary() {
+                        action_armed_at = None;
+                    }
+                    last_frame = elapsed();
+                    last_sample = done;
                 }
-                last_frame = elapsed();
-                last_sample = done;
                 continue;
             }
         }

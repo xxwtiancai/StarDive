@@ -142,6 +142,53 @@ def test_post_click_ratio_shortcuts_do_not_need_images(monkeypatch):
         assert detector.post_click_change(first, second) == expected
 
 
+@pytest.mark.parametrize("col, row, expected_small", [(16, 10, True), (31, 0, False), (0, 31, False)])
+def test_post_click_single_interior_tile_change_detected(col, row, expected_small):
+    """A single changed tile on the 32x32 grid has ratio 1/1024 = 0.0009765625 (< 0.001).
+    Remote small updates (e.g. a single Calculator display digit) must still register
+    as a small interior repaint while single edge tiles (menu bar / dock clock) stay ignored.
+    """
+    detector = TileDiffDetector()
+    base = bytearray([40] * (32 * 32 * 3))
+    mutated = bytearray(base)
+    idx = (row * 32 + col) * 3
+    mutated[idx : idx + 3] = bytes([90, 90, 90])
+
+    first = Frame(
+        seq=1,
+        t=10.0,
+        jpeg=b"\xff\xd8\xff\xd9",
+        width=1088,
+        height=704,
+        meta={"display": 1, "scale": 2, "meta_received": True, "tile_grid_rgb": bytes(base)},
+    )
+    second = Frame(
+        seq=2,
+        t=10.2,
+        jpeg=b"\xff\xd8\xff\xd9",
+        width=1088,
+        height=704,
+        meta={
+            "display": 1,
+            "scale": 2,
+            "meta_received": True,
+            "tile_grid_rgb": bytes(mutated),
+            "tile_rgb_diff_ratio": 1.0 / 1024.0,
+        },
+    )
+    assert detector.post_click_change(first, second) == (False, expected_small)
+    # Also verify without pre-reported ratio (non-consecutive seq fallback).
+    second_nonconsec = Frame(
+        seq=4,
+        t=10.4,
+        jpeg=b"\xff\xd8\xff\xd9",
+        width=1088,
+        height=704,
+        meta={"display": 1, "scale": 2, "meta_received": True, "tile_grid_rgb": bytes(mutated)},
+    )
+    assert detector.post_click_change(first, second_nonconsec) == (False, expected_small)
+
+
 def _base_app_screen(w: int = 1280, h: int = 800, *, dark: bool = False) -> Image.Image:
     bg = (28, 30, 36) if dark else (246, 247, 249)
     panel = (40, 44, 52) if dark else (255, 255, 255)

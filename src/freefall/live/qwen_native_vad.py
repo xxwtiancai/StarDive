@@ -1084,11 +1084,7 @@ class QwenNativeVadDuplex:
                 if cursor is not None:
                     c.sent_cursor = cursor
                     _, _, (cx, cy) = cursor
-                    hint = f"cursor=({cx},{cy}) 表示用户说话时的鼠标位置，只用于解析指代。"
-                    if a.s.mode in ("drive", "background"):
-                        hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
-                    hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
-                    extra_parts.append(hint)
+                    extra_parts.append(f"cursor=({cx},{cy})")
 
             prep = await adapter.prepare_native_vad_turn(
                 a.context,

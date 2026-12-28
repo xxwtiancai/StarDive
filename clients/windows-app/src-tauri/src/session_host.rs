@@ -2774,12 +2774,14 @@ fn step_frame_pacer(
     if let Some(max_edge) = client.take_pending_inspect() {
         pacer.note_attempt(now);
         if client.capture_inspect(max_edge)? {
-            let done = Instant::now();
-            pacer.note_sent(done, client.last_frame_captured_at());
-            if !pacer.has_action_boundary() {
-                *action_armed_at = None;
+            if !client.last_inspect_was_roi() {
+                let done = Instant::now();
+                pacer.note_sent(done, client.last_frame_captured_at());
+                if !pacer.has_action_boundary() {
+                    *action_armed_at = None;
+                }
+                *last_sample = done;
             }
-            *last_sample = done;
             return Ok(());
         }
     }

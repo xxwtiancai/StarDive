@@ -22,8 +22,11 @@ def mac_host(monkeypatch):
 
 def test_early_inspect_rule_reaches_the_model():
     agent = QwenDirectLiveAgent(Client("success").session, adapter=_StubAdapter([]), db_path=":memory:")
-    rule = next(line for line in agent.context.system_prompt.splitlines() if "第 1 步或第 2 步" in line)
-    assert all(term in rule for term in ("巡航帧", "主动输出 inspect", "全屏高清", "inspect X Y", "局部高清"))
+    rule = next(line for line in agent.context.system_prompt.splitlines() if line.startswith("9. "))
+    assert "第 1 步或第 2 步" not in rule
+    assert all(
+        term in rule for term in ("巡航帧", "任意步骤", "主动输出 inspect", "全屏高清", "inspect X Y", "局部高清")
+    )
 
 
 def test_automatic_inspect_keeps_full_screen_and_only_explicit_focus_crops(monkeypatch):
@@ -44,7 +47,7 @@ def test_automatic_inspect_keeps_full_screen_and_only_explicit_focus_crops(monke
             assert full.tier == "inspect" and full.crop_box is None
             assert (full.width, full.height, full.tiles) == (1376, 896, 1204)
             assert zoom.tier == "inspect" and zoom.crop_box is not None
-            assert "局部高清放大视图" in adapter.texts[3]
+            assert "局部高清聚焦视图" in adapter.texts[3]
         finally:
             await agent.close()
 

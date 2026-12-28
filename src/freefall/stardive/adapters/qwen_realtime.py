@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import ssl
 import time
 import weakref
@@ -62,6 +63,71 @@ class _WsTurn:
     preserve_audio_order: bool = False
 
 
+_ROI_SNAPSHOT_COORD_VERB_RE = re.compile(
+    r"\b(click|double_click|right_click|move|drag|scroll|inspect|copy|"
+    r"draw_box|draw_circle|draw_arrow|draw_line|draw_label|callout|draw_ink)\b"
+    r"(?:\s*[\s,]\s*-?\d+){2,}"
+)
+_ROI_SNAPSHOT_TUPLE_RE = re.compile(r"\(\s*\d{1,4}\s*,\s*\d{1,4}\s*\)")
+
+
+def _sanitize_snapshot_for_roi(snapshot: str) -> str:
+    """Strip full-screen numeric coordinates from a WS-pruning MEMORY SNAPSHOT on cropped ROI steps.
+
+    Prevents global 0-1000 action/failure numbers from biasing local 0-1000 ROI targeting while
+    preserving semantic progress (`open`, `type`, `key`, `Tasks`, `VFS`, receipts).
+    """
+    if not snapshot:
+        return snapshot
+    scrubbed = False
+    out_lines: list[str] = []
+    in_coord_section = False
+    for line in snapshot.splitlines():
+        if line.startswith(
+            (
+                "Prior actions and receipts",
+                "Current task (reference only)",
+                "Failed actions & avoid zones",
+                "Compacted summary",
+            )
+        ):
+            in_coord_section = True
+            if ":" in line:
+                head, tail = line.split(":", 1)
+                new_tail = _ROI_SNAPSHOT_COORD_VERB_RE.sub(r"\1 [整屏坐标已省略]", tail)
+                new_tail = _ROI_SNAPSHOT_TUPLE_RE.sub("[整屏坐标已省略]", new_tail)
+                if new_tail != tail:
+                    scrubbed = True
+                out_lines.append(f"{head}:{new_tail}")
+            else:
+                out_lines.append(line)
+            continue
+        if line.startswith(
+            (
+                "Primary goal",
+                "Steering notes:",
+                "Tasks:",
+                "History frames",
+                "VFS ",
+                "[MEMORY SNAPSHOT]",
+            )
+        ):
+            in_coord_section = False
+            out_lines.append(line)
+            continue
+        if in_coord_section:
+            new_line = _ROI_SNAPSHOT_COORD_VERB_RE.sub(r"\1 [整屏坐标已省略]", line)
+            new_line = _ROI_SNAPSHOT_TUPLE_RE.sub("[整屏坐标已省略]", new_line)
+            if new_line != line:
+                scrubbed = True
+            out_lines.append(new_line)
+        else:
+            out_lines.append(line)
+    if scrubbed:
+        out_lines.append("[注：历史记录中的整屏坐标已省略；本步请严格按当前局部聚焦图 0-1000 局部坐标操作]")
+    return "\n".join(out_lines)
+
+
 def _snapshot_memory_key(snapshot: str) -> str:
     """Stable key for durable memory; hashes actions when no durable tasks/notes exist."""
     if not snapshot:
@@ -77,6 +143,7 @@ def _snapshot_memory_key(snapshot: str) -> str:
             in_vfs = True
         elif not in_vfs and (
             line.startswith("Prior actions and receipts")
+            or line.startswith("Current task (reference only)")
             or line.startswith("Compacted summary")
             or line.startswith("History frames (load_history")
         ):
@@ -1955,6 +2022,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     )
                 snapshot = "\n".join(updates)
             if snapshot:
+                if frame is not None and (frame.crop_region is not None or frame.crop_box is not None):
+                    snapshot = _sanitize_snapshot_for_roi(snapshot)
                 current = context.latest_turn_text()
                 # A visual follow-up may already include the receipt plus a transient instruction.
                 if current and not user_text.startswith(current):
@@ -1963,6 +2032,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         elif reopened and hasattr(context, "build_recovery_packet"):
             snapshot = context.build_recovery_packet()
             if snapshot:
+                if frame is not None and (frame.crop_region is not None or frame.crop_box is not None):
+                    snapshot = _sanitize_snapshot_for_roi(snapshot)
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
         if self.live_context:

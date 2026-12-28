@@ -186,6 +186,28 @@ pub fn is_shell_window(class: &str) -> bool {
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 
+/// Visible normal top-level windows across processes in front-to-back Z-order
+/// for Funnel L1/L2 ROI window framing, excluding StarDive itself, shell/desktop
+/// chrome, floating tool windows, and tiny fragments (`< 64 DIP`).
+/// Store/UWP windows are attributed to their real app PID via [`owner`].
+pub fn visible_roi_windows(raws: &[RawWindow], self_pid: u32, dpi: u32) -> Vec<(u32, [f64; 4])> {
+    let min_edge = 64.0 * ((dpi.max(96) as f64) / 96.0);
+    raws.iter()
+        .filter(|w| w.on_screen() && !w.tool && !is_shell_window(&w.class))
+        .filter_map(|w| {
+            let (pid, _) = owner(w);
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            let rect = w.rect();
+            if rect[2] < min_edge || rect[3] < min_edge {
+                return None;
+            }
+            Some((pid, rect))
+        })
+        .collect()
+}
+
 /// The windows UI Automation reads for a target, from its windows as
 /// (hwnd, class) in the order given. File Explorer owns the desktop and the
 /// taskbars too; reading those returns the desktop icons instead of the open
@@ -2261,5 +2283,28 @@ mod placement_tests {
         popup.tool = true;
         popup.class = "OtherOverlay".into();
         assert!(!is_same_process_native_ink(42, Some(indicator), &popup, 98765, flags));
+    }
+
+    #[test]
+    fn visible_roi_windows_filters_self_shell_tool_cloaked_tiny_and_attributes_store_apps() {
+        let self_win = raw(1, 999, [100, 100, 500, 500]);
+        let mut shell = raw(2, 10, [0, 0, 1920, 1080]);
+        shell.class = "Progman".into();
+        let mut tool = raw(3, 20, [100, 100, 500, 500]);
+        tool.tool = true;
+        let mut cloaked = raw(4, 30, [100, 100, 500, 500]);
+        cloaked.cloaked = true;
+        let tiny = raw(5, 40, [100, 100, 150, 150]); // 50x50 < 64
+        let mut store_calc = raw(6, 500, [600, 200, 960, 740]);
+        store_calc.class = FRAME_HOST_CLASS.into();
+        store_calc.frame_host = true;
+        store_calc.hosted = vec![(CORE_WINDOW_CLASS.into(), 88, 61)];
+        let editor = raw(7, 77, [0, 0, 1920, 1080]);
+
+        let list = visible_roi_windows(&[self_win, shell, tool, cloaked, tiny, store_calc, editor], 999, 96);
+        assert_eq!(
+            list,
+            vec![(88, [600.0, 200.0, 360.0, 540.0]), (77, [0.0, 0.0, 1920.0, 1080.0]),]
+        );
     }
 }
